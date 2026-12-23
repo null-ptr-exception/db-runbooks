@@ -119,6 +119,9 @@ payload() {
   wait_value "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE $match;" 1
   local id
   id="$(db_sql "SELECT ID FROM information_schema.PROCESSLIST WHERE $match;")"
+  submit_sessions "$(payload diagnose)"
+  jq -e --arg id "$id" '.plans | any(.connection_id == $id and
+    .reason_code == "SESSION_PLAN_READY" and (.plan.rows | length) == 2)' <<< "$TASK_RESULT"
   submit_sessions "$(payload explain "$id")"
   assert_equal "$(jq -r .reason_code <<< "$TASK_RESULT")" SESSION_PLAN_READY
   assert_equal "$(jq -r .statement_confirmed <<< "$TASK_RESULT")" true

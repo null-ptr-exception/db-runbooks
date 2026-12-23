@@ -43,6 +43,16 @@ The default action is read-only. Result `sections` contains:
 - `lock_waits`: current row-lock waiting/blocking transaction relationships.
   An idle blocker may have null SQL text.
 
+`plans` holds the execution plans of the longest-running client statements in
+`processlist` (3 by default), so one diagnosis shows both what is running and how.
+Each entry has the connection, query ID, user, database, duration, SQL and a
+`reason_code`; when a plan was read it also has `plan`, `statement_confirmed` and
+`findings`, as described under [`explain`](#execution-plan-of-one-running-statement).
+Statements listed as waiting in `lock_waits` are left out, because they cannot
+answer until the wait ends. `SESSION_PLAN_SKIPPED` means the task had already run
+for 60 seconds. `plans` is `null` when it is turned off or `processlist` was not
+collected. A missing plan never changes the overall READY/PARTIAL/ERROR result.
+
 Each section has `collected`, its read-start `collected_at`, `rows`, and
 `truncated`. The top-level timestamp is the task collection start. Failed reads return
 `rows:null`, not an empty healthy result. `findings` groups **observed** row-lock
@@ -56,7 +66,8 @@ time and exact pod, not a reconstruction of the original alert instant.
 
 ## Execution plan of one running statement
 
-`explain` is read-only. Take `connection_id` from the `processlist` section of a
+Diagnosis already includes the plans of the longest-running statements. Use
+`explain` for any other one. It is read-only. Take `connection_id` from the `processlist` section of a
 diagnosis on the same pod:
 
 ```json
@@ -195,7 +206,8 @@ the authorized operational audience, outside public source/examples.
 
 Deployment policy in `mariadb.env` controls row limit (100, max 1000), SQL text
 limit (4096, max 65536), read statement timeout (5 seconds, max 10), verification
-attempts (3, max 5, one second apart), and additional protected users. Each list
+attempts (3, max 5, one second apart), plans collected per diagnosis
+(`SESSION_PLAN_LIMIT_DEFAULT`, 3, max 5, 0 turns it off), and additional protected users. Each list
 fetches one extra row to detect truncation. A row cap bounds returned data;
 it does not eliminate scanning/sorting cost. No Performance Schema/sys schema
 installation is required. SQL/timeouts must be validated against deployment's

@@ -96,8 +96,14 @@ if 'exec' in args:
     elif section=='lock_waits':
         out({'waiting_transaction_id':'101','waiting_connection_id':'43',
              'blocking_transaction_id':'100','blocking_connection_id':'42'})
+        if env('MOCK_WAITER'):
+            out({'waiting_transaction_id':'102','waiting_connection_id':env('MOCK_WAITER'),
+                 'blocking_transaction_id':'100','blocking_connection_id':'42'})
     elif section=='inspect':
         if env('MOCK_NOT_FOUND'): sys.exit(0)
+        if env('SESSION_ACTION','diagnose')=='diagnose':
+            target=int(query.rsplit('p.ID=',1)[1].rstrip(';\n'))
+            out({'connection_id':str(target),'query_id':str(target+10)}); sys.exit(0)
         reread=Path(env('MOCK_SQL_LOG')).read_text().count('/* sessions:inspect */')>1
         if reread and env('MOCK_FAIL_REREAD'): die()
         query_id=env('MOCK_QUERY_ID_AFTER') if reread and env('MOCK_QUERY_ID_AFTER') else env('MOCK_QUERY_ID','73')
@@ -518,4 +524,41 @@ plan_reads() {
   [ "$status" -eq 0 ]
   [ "$(field '.reason_code')" = SESSION_PLAN_UNCONFIRMED ]
   [ "$(field '.statement_confirmed')" = null ]
+}
+
+@test "sessions diagnosis includes plans of the longest-running statements in one run" {
+  run_sessions SESSION_PLAN_LIMIT_DEFAULT=2
+  [ "$status" -eq 0 ]
+  [ "$(field '.reason_code')" = SESSION_DIAGNOSTICS_READY ]
+  [ "$(field '[.plans[].connection_id] | join(",")')" = 10,11 ]
+  [ "$(field '.plans[0].reason_code')" = SESSION_PLAN_READY ]
+  [ "$(field '.plans[0].statement_confirmed')" = true ]
+  [ "$(field '.plans[0].sql')" = $'select "a\\b"\nfrom example' ]
+  [ "$(field '.plans[0].findings[0].type')" = full_table_scan ]
+  assert_no_kill
+}
+
+@test "sessions diagnosis does not ask row-lock waiters for a plan" {
+  run_sessions MOCK_WAITER=10
+  [ "$status" -eq 0 ]
+  [ "$(field '[.plans[].connection_id] | join(",")')" = 11,12 ]
+  [ "$(plan_reads)" = 2 ]
+}
+
+@test "sessions diagnosis stays ready when plans are unavailable or turned off" {
+  run_sessions MOCK_PLAN_ERROR_CODE=1969
+  [ "$status" -eq 0 ]
+  [ "$(field '.reason_code')" = SESSION_DIAGNOSTICS_READY ]
+  [ "$(field '.plans[0].reason_code')" = SESSION_PLAN_TIMEOUT ]
+  [ "$(field '.plans[0] | has("plan")')" = false ]
+  rm -f "$MOCK_SQL_LOG"
+  run_sessions SESSION_PLAN_LIMIT_DEFAULT=0
+  [ "$status" -eq 0 ]
+  [ "$(field '.plans')" = null ]
+  [ "$(plan_reads)" = 0 ]
+  run_sessions MOCK_FAIL_SECTION=processlist
+  [ "$(field '.plans')" = null ]
+  run_sessions SESSION_PLAN_LIMIT_DEFAULT=6
+  [ "$status" -ne 0 ]
+  [ "$(field '.reason_code')" = SESSION_INVALID_POLICY ]
 }

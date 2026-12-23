@@ -32,6 +32,7 @@ SESSION_ROW_LIMIT="${SESSION_ROW_LIMIT_DEFAULT:-100}"
 SESSION_SQL_LIMIT="${SESSION_SQL_LIMIT_DEFAULT:-4096}"
 SESSION_READ_TIMEOUT="${SESSION_READ_TIMEOUT_DEFAULT:-5}"
 SESSION_VERIFY_ATTEMPTS="${SESSION_VERIFY_ATTEMPTS_DEFAULT:-3}"
+SESSION_PLAN_LIMIT="${SESSION_PLAN_LIMIT_DEFAULT:-3}"
 PROTECTED_USERS="root,mariadb.sys,mysql,system user,event_scheduler,${SESSION_PROTECTED_USERS_DEFAULT:-}"
 RESULT_FILE="${AQSH_RESULT_FILE:-}"
 COLLECTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -63,6 +64,8 @@ for setting in SESSION_ROW_LIMIT SESSION_SQL_LIMIT SESSION_READ_TIMEOUT SESSION_
 done
 (( SESSION_ROW_LIMIT <= 1000 && SESSION_SQL_LIMIT <= 65536 &&
    SESSION_READ_TIMEOUT <= 10 && SESSION_VERIFY_ATTEMPTS <= 5 )) || block SESSION_INVALID_POLICY
+# 0 turns plan collection during diagnosis off.
+[[ "$SESSION_PLAN_LIMIT" =~ ^[0-5]$ ]] || block SESSION_INVALID_POLICY
 if [[ "$ACTION" != diagnose ]]; then
   is_id "$CONNECTION_ID" || block SESSION_INVALID_INPUT
 fi
@@ -155,6 +158,69 @@ section() {
       truncated:null, rows:null, error:"collection unavailable"}'
   fi
 }
+# Plan of the statement CONNECTION_ID was running under the given query ID.
+# Prints {reason_code} plus, when a plan was read, the plan and its findings.
+collect_plan() {
+  local query_id="$1" query raw rows at after confirmed=null reason=SESSION_PLAN_FAILED error_file
+  query="$(sessions_query plan)" || return 1
+  error_file="$(mktemp)" || return 1
+  at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # The target thread produces its own plan. One waiting for a row lock cannot
+  # answer until the wait ends, so the statement bound keeps it from holding the
+  # task (the server's own wait is 30 seconds).
+  if ! raw="$(plan_sql "SET STATEMENT max_statement_time=$SESSION_READ_TIMEOUT FOR $query" "$error_file")"; then
+    if grep -Eq '^ERROR 1094 \(' "$error_file"; then
+      reason=SESSION_NOT_FOUND
+    elif grep -Eq '^ERROR 1933 \(' "$error_file"; then
+      reason=SESSION_PLAN_UNAVAILABLE
+    elif grep -Eq '^ERROR 1969 \(' "$error_file"; then
+      reason=SESSION_PLAN_TIMEOUT
+    fi
+    rm -f "$error_file"
+    jq -nc --arg reason "$reason" '{reason_code:$reason}'
+    return 0
+  fi
+  rm -f "$error_file"
+  rows="$(parse_plan <<< "$raw" 2>/dev/null)" || {
+    jq -nc '{reason_code:"SESSION_PLAN_FAILED"}'; return 0
+  }
+  # A connection runs one statement at a time and every statement gets a new
+  # query ID. The same ID after the plan means no later statement started, so
+  # the plan belongs to the inspected SQL. null: the re-read failed.
+  if after="$(read_rows inspect)"; then
+    confirmed="$(jq -c --arg id "$query_id" \
+      'length == 1 and .[0].query_id == $id' <<< "$after")" || confirmed=null
+  fi
+  jq -nc --argjson rows "$rows" --arg at "$at" --argjson confirmed "$confirmed" '
+    {reason_code:(if $confirmed == true then "SESSION_PLAN_READY" else "SESSION_PLAN_UNCONFIRMED" end),
+     plan:{collected_at:$at, rows:$rows}, statement_confirmed:$confirmed,
+     findings:[$rows[] | select(.type == "ALL") |
+       {type:"full_table_scan", table:.table, estimated_rows:.rows}]}'
+}
+# Plans of the longest-running client statements in the collected process list.
+# Known row-lock waiters are left out: they cannot answer, and lock_waits
+# already names them. Plans are extra evidence and never change the status.
+collect_top_plans() {
+  local sections="$1" targets target plan result='[]'
+  targets="$(jq -c --argjson limit "$SESSION_PLAN_LIMIT" '
+    ([.lock_waits.rows[]?.waiting_connection_id]) as $waiting |
+    [.processlist.rows[]? | select((.command == "Query" or .command == "Execute") and .sql != null) |
+      select(.connection_id as $id | $waiting | index($id) == null)][:$limit][]' <<< "$sections")" || return 1
+  while IFS= read -r target; do
+    [[ -n "$target" ]] || continue
+    CONNECTION_ID="$(jq -r .connection_id <<< "$target")"
+    # Leave room for the 2-minute task timeout under the largest read timeout.
+    if ! is_id "$CONNECTION_ID" || (( SECONDS >= 60 )); then
+      plan='{"reason_code":"SESSION_PLAN_SKIPPED"}'
+    else
+      plan="$(collect_plan "$(jq -r .query_id <<< "$target")")" || plan='{"reason_code":"SESSION_PLAN_FAILED"}'
+    fi
+    result="$(jq -c --argjson target "$target" --argjson plan "$plan" '. + [
+      ($target | {connection_id, query_id, user, database, command_seconds, sql, sql_truncated}) + $plan]' \
+      <<< "$result")" || return 1
+  done <<< "$targets"
+  printf '%s\n' "$result"
+}
 
 if [[ "$ACTION" == diagnose ]]; then
   SECTIONS='{}'
@@ -171,6 +237,11 @@ if [[ "$ACTION" == diagnose ]]; then
           transaction_id:.[0].blocking_transaction_id,
           observed_waiting_transactions:(map(.waiting_transaction_id)|unique|length)}]
        else null end)}')"
+  PLANS=null
+  if [[ "$SESSION_PLAN_LIMIT" != 0 ]] && jq -e '.processlist.collected' <<< "$SECTIONS" >/dev/null; then
+    PLANS="$(collect_top_plans "$SECTIONS")" || PLANS=null
+  fi
+  EXTRA="$(jq -c --argjson plans "$PLANS" '. + {plans:$plans}' <<< "$EXTRA")"
   AVAILABLE="$(jq '[.[] | select(.collected)] | length' <<< "$SECTIONS")"
   if [[ "$AVAILABLE" == 0 ]]; then
     emit ERROR SESSION_DIAGNOSTICS_UNAVAILABLE "$EXTRA"; exit 1
@@ -198,51 +269,15 @@ if [[ "$ACTION" == explain ]]; then
   EXTRA="$(jq -nc --argjson before "$BEFORE" '{before:$before}')"
   jq -e '. as $row | (["Query","Execute"]|index($row.command)) != null and .sql != null' \
     <<< "$BEFORE" >/dev/null || { emit BLOCKED SESSION_QUERY_NOT_RUNNING "$EXTRA"; exit 1; }
-  PLAN_QUERY="$(sessions_query plan)" || error SESSION_PLAN_FAILED
-  PLAN_ERROR_FILE="$(mktemp)" || error SESSION_PLAN_FAILED
-  trap 'rm -f "$PLAN_ERROR_FILE"' EXIT
-  PLAN_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  # The target thread produces its own plan. One waiting for a row lock cannot
-  # answer until the wait ends, so the statement bound keeps it from holding the
-  # task (the server's own wait is 30 seconds).
-  if ! RAW_PLAN="$(plan_sql "SET STATEMENT max_statement_time=$SESSION_READ_TIMEOUT FOR $PLAN_QUERY" \
-    "$PLAN_ERROR_FILE")"; then
-    REASON=SESSION_PLAN_FAILED
-    if grep -Eq '^ERROR 1094 \(' "$PLAN_ERROR_FILE"; then
-      REASON=SESSION_NOT_FOUND
-    elif grep -Eq '^ERROR 1933 \(' "$PLAN_ERROR_FILE"; then
-      REASON=SESSION_PLAN_UNAVAILABLE
-    elif grep -Eq '^ERROR 1969 \(' "$PLAN_ERROR_FILE"; then
-      REASON=SESSION_PLAN_TIMEOUT
-    fi
-    rm -f "$PLAN_ERROR_FILE"
-    trap - EXIT
-    case "$REASON" in
-      SESSION_NOT_FOUND|SESSION_PLAN_UNAVAILABLE) emit NO_ACTION "$REASON" "$EXTRA"; exit 0 ;;
-      *) emit ERROR "$REASON" "$EXTRA"; exit 1 ;;
-    esac
-  fi
-  rm -f "$PLAN_ERROR_FILE"
-  trap - EXIT
-  PLAN_ROWS="$(parse_plan <<< "$RAW_PLAN" 2>/dev/null)" || { emit ERROR SESSION_PLAN_FAILED "$EXTRA"; exit 1; }
-  # A connection runs one statement at a time and every statement gets a new
-  # query ID. The same ID after the plan means no later statement started, so
-  # the plan belongs to the SQL in "before". null: the re-read failed.
-  CONFIRMED=null
-  if AFTER="$(read_rows inspect)"; then
-    CONFIRMED="$(jq -c --argjson before "$BEFORE" \
-      'length == 1 and .[0].query_id == $before.query_id' <<< "$AFTER")" || CONFIRMED=null
-  fi
-  EXTRA="$(jq -nc --argjson before "$BEFORE" --argjson rows "$PLAN_ROWS" \
-    --arg at "$PLAN_AT" --argjson confirmed "$CONFIRMED" '
-    {before:$before, plan:{collected_at:$at, rows:$rows}, statement_confirmed:$confirmed,
-     findings:[$rows[] | select(.type == "ALL") |
-       {type:"full_table_scan", table:.table, estimated_rows:.rows}]}')"
-  if [[ "$CONFIRMED" == true ]]; then
-    emit READY SESSION_PLAN_READY "$EXTRA"
-  else
-    emit PARTIAL SESSION_PLAN_UNCONFIRMED "$EXTRA"
-  fi
+  PLAN="$(collect_plan "$(jq -r .query_id <<< "$BEFORE")")" || error SESSION_PLAN_FAILED
+  REASON="$(jq -r .reason_code <<< "$PLAN")"
+  EXTRA="$(jq -c --argjson plan "$PLAN" '. + ($plan | del(.reason_code))' <<< "$EXTRA")"
+  case "$REASON" in
+    SESSION_PLAN_READY) emit READY "$REASON" "$EXTRA" ;;
+    SESSION_PLAN_UNCONFIRMED) emit PARTIAL "$REASON" "$EXTRA" ;;
+    SESSION_NOT_FOUND|SESSION_PLAN_UNAVAILABLE) emit NO_ACTION "$REASON" "$EXTRA" ;;
+    *) emit ERROR "$REASON" "$EXTRA"; exit 1 ;;
+  esac
   exit 0
 fi
 

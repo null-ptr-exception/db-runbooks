@@ -57,7 +57,7 @@ is_id() { [[ "$1" =~ ^[1-9][0-9]*$ && ${#1} -le 20 ]]; }
   || block SESSION_INVALID_INPUT
 [[ "$TARGET_POD" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ && ${#TARGET_POD} -le 253 ]] \
   || block SESSION_INVALID_INPUT
-case "$ACTION" in diagnose|kill-query|kill-connection) ;; *) block SESSION_INVALID_INPUT ;; esac
+case "$ACTION" in diagnose|explain|kill-query|kill-connection) ;; *) block SESSION_INVALID_INPUT ;; esac
 for setting in SESSION_ROW_LIMIT SESSION_SQL_LIMIT SESSION_READ_TIMEOUT SESSION_VERIFY_ATTEMPTS; do
   is_uint "${!setting}" || block SESSION_INVALID_POLICY
 done
@@ -65,6 +65,9 @@ done
    SESSION_READ_TIMEOUT <= 10 && SESSION_VERIFY_ATTEMPTS <= 5 )) || block SESSION_INVALID_POLICY
 if [[ "$ACTION" != diagnose ]]; then
   is_id "$CONNECTION_ID" || block SESSION_INVALID_INPUT
+fi
+# explain is read-only, so only the termination actions carry the gates.
+if [[ "$ACTION" == kill-* ]]; then
   [[ "$DRY_RUN" == true || "$DRY_RUN" == false ]] || block SESSION_INVALID_INPUT
   [[ "$CONFIRM" == true || "$CONFIRM" == false ]] || block SESSION_INVALID_INPUT
   [[ "$DRY_RUN:$CONFIRM" == true:false || "$DRY_RUN:$CONFIRM" == false:true ]] \
@@ -96,6 +99,25 @@ sql() {
   local query="$1" stderr_file="${2:-/dev/null}"
   mariadb_exec "$TARGET_POD" mariadb -u root -p"$PASSWORD" \
     --connect-timeout=5 --raw -N -B -e "$query" 2>"$stderr_file"
+}
+# SHOW EXPLAIN cannot be wrapped in JSON_OBJECT. Without --raw the batch client
+# escapes tab, newline and backslash inside values, so rows split safely.
+plan_sql() {
+  local query="$1" stderr_file="$2"
+  mariadb_exec "$TARGET_POD" mariadb -u root -p"$PASSWORD" \
+    --connect-timeout=5 -B -e "$query" 2>"$stderr_file"
+}
+# Header row plus one row per plan line; the literal NULL is SQL NULL.
+parse_plan() {
+  jq -Rsc '
+    def unescape: gsub("\\\\(?<c>[\\\\tn0])"; {"\\": "\\", "t": "\t", "n": "\n", "0": "\u0000"}[.c]);
+    split("\n") | map(select(length > 0)) |
+    if length < 2 then error("no plan rows") else . end |
+    (.[0] | split("\t") | map(unescape)) as $cols |
+    .[1:] | map(split("\t") |
+      if length != ($cols | length) then error("column mismatch") else . end |
+      [., $cols] | transpose |
+      map({(.[1]): (if .[0] == "NULL" then null else (.[0] | unescape) end)}) | add)'
 }
 verify_target() {
   local rows
@@ -168,6 +190,62 @@ jq -e --arg id "$CONNECTION_ID" 'length == 1 and .[0].connection_id == $id and
   (.[0].fingerprint|test("^[a-f0-9]{64}$"))' \
   <<< "$BEFORE" >/dev/null || error SESSION_INSPECTION_FAILED
 BEFORE="$(jq -c '.[0]' <<< "$BEFORE")"
+
+if [[ "$ACTION" == explain ]]; then
+  # Read-only, so protected accounts may be explained. The fingerprint only
+  # binds termination previews; leave it out so it cannot be reused for one.
+  BEFORE="$(jq -c 'del(.fingerprint)' <<< "$BEFORE")"
+  EXTRA="$(jq -nc --argjson before "$BEFORE" '{before:$before}')"
+  jq -e '. as $row | (["Query","Execute"]|index($row.command)) != null and .sql != null' \
+    <<< "$BEFORE" >/dev/null || { emit BLOCKED SESSION_QUERY_NOT_RUNNING "$EXTRA"; exit 1; }
+  PLAN_QUERY="$(sessions_query plan)" || error SESSION_PLAN_FAILED
+  PLAN_ERROR_FILE="$(mktemp)" || error SESSION_PLAN_FAILED
+  trap 'rm -f "$PLAN_ERROR_FILE"' EXIT
+  PLAN_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # The target thread produces its own plan. One waiting for a row lock cannot
+  # answer until the wait ends, so the statement bound keeps it from holding the
+  # task (the server's own wait is 30 seconds).
+  if ! RAW_PLAN="$(plan_sql "SET STATEMENT max_statement_time=$SESSION_READ_TIMEOUT FOR $PLAN_QUERY" \
+    "$PLAN_ERROR_FILE")"; then
+    REASON=SESSION_PLAN_FAILED
+    if grep -Eq '^ERROR 1094 \(' "$PLAN_ERROR_FILE"; then
+      REASON=SESSION_NOT_FOUND
+    elif grep -Eq '^ERROR 1933 \(' "$PLAN_ERROR_FILE"; then
+      REASON=SESSION_PLAN_UNAVAILABLE
+    elif grep -Eq '^ERROR 1969 \(' "$PLAN_ERROR_FILE"; then
+      REASON=SESSION_PLAN_TIMEOUT
+    fi
+    rm -f "$PLAN_ERROR_FILE"
+    trap - EXIT
+    case "$REASON" in
+      SESSION_NOT_FOUND|SESSION_PLAN_UNAVAILABLE) emit NO_ACTION "$REASON" "$EXTRA"; exit 0 ;;
+      *) emit ERROR "$REASON" "$EXTRA"; exit 1 ;;
+    esac
+  fi
+  rm -f "$PLAN_ERROR_FILE"
+  trap - EXIT
+  PLAN_ROWS="$(parse_plan <<< "$RAW_PLAN" 2>/dev/null)" || { emit ERROR SESSION_PLAN_FAILED "$EXTRA"; exit 1; }
+  # A connection runs one statement at a time and every statement gets a new
+  # query ID. The same ID after the plan means no later statement started, so
+  # the plan belongs to the SQL in "before". null: the re-read failed.
+  CONFIRMED=null
+  if AFTER="$(read_rows inspect)"; then
+    CONFIRMED="$(jq -c --argjson before "$BEFORE" \
+      'length == 1 and .[0].query_id == $before.query_id' <<< "$AFTER")" || CONFIRMED=null
+  fi
+  EXTRA="$(jq -nc --argjson before "$BEFORE" --argjson rows "$PLAN_ROWS" \
+    --arg at "$PLAN_AT" --argjson confirmed "$CONFIRMED" '
+    {before:$before, plan:{collected_at:$at, rows:$rows}, statement_confirmed:$confirmed,
+     findings:[$rows[] | select(.type == "ALL") |
+       {type:"full_table_scan", table:.table, estimated_rows:.rows}]}')"
+  if [[ "$CONFIRMED" == true ]]; then
+    emit READY SESSION_PLAN_READY "$EXTRA"
+  else
+    emit PARTIAL SESSION_PLAN_UNCONFIRMED "$EXTRA"
+  fi
+  exit 0
+fi
+
 # Only normal client commands are eligible. The built-in protected users cannot
 # be removed by deployment configuration; additional users can be protected.
 jq -e --arg users "$PROTECTED_USERS" '

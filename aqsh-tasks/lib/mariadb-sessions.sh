@@ -92,6 +92,12 @@ LEFT JOIN information_schema.INNODB_TRX t ON t.TRX_MYSQL_THREAD_ID=p.ID
 WHERE p.ID=$CONNECTION_ID;
 SQL
       ;;
+    plan)
+      # Tabular output: FORMAT=JSON needs MariaDB 10.9+, the sandbox runs 10.6.
+      cat <<SQL
+SHOW EXPLAIN /* sessions:plan */ FOR $CONNECTION_ID;
+SQL
+      ;;
     verify)
       cat <<SQL
 SELECT /* sessions:verify */ JSON_OBJECT(

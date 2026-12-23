@@ -184,7 +184,7 @@ tasks:
         default: "true"
   sessions:
     script: mariadb/sessions.sh
-    description: "Bounded session diagnostics or explicit query/connection termination on one MariaDB pod"
+    description: "Bounded session diagnostics, a running statement's plan, or explicit query/connection termination on one MariaDB pod"
     timeout: 2m
     # Combined read/write entry point: restrict to control-plane identities.
     # Deployment must replace this sandbox group with its operator group.
@@ -205,7 +205,7 @@ tasks:
         required: false
         type: string
         default: diagnose
-        pattern: '^(diagnose|kill-query|kill-connection)$'
+        pattern: '^(diagnose|explain|kill-query|kill-connection)$'
       - name: connection_id
         env: CONNECTION_ID
         required: false

@@ -39,11 +39,28 @@ if 'exec' in args:
     if 'printenv MARIADB_ROOT_PASSWORD' in text:
         if env('MOCK_NO_PASSWORD'): die()
         print('unit-only-password'); sys.exit(0)
-    if '--raw' not in args or '-e' not in args:
+    if '-e' not in args:
         raise SystemExit('unexpected client invocation')
     query=args[args.index('-e')+1]
     with Path(env('MOCK_SQL_LOG')).open('a') as f:
         f.write(query+'\n')
+    if '/* sessions:plan */' in query:
+        # The plan needs the header row and batch escaping (no --raw, no -N).
+        if '--raw' in args or '-N' in args:
+            raise SystemExit('unexpected plan client invocation')
+        if not query.startswith('SET STATEMENT max_statement_time='):
+            raise SystemExit('unbounded plan read')
+        if env('MOCK_PLAN_ERROR_CODE'):
+            print(f"ERROR {env('MOCK_PLAN_ERROR_CODE')} (HY000) at line 1: unit-only-password",file=sys.stderr)
+            die()
+        if env('MOCK_PLAN_BAD'):
+            print('not a plan'); sys.exit(0)
+        print('id\tselect_type\ttable\ttype\tpossible_keys\tkey\tkey_len\tref\trows\tExtra')
+        print('1\tSIMPLE\tt\tALL\tNULL\tNULL\tNULL\tNULL\t199836\tUsing where')
+        print('1\tSIMPLE\tb\\tx\teq_ref\tPRIMARY\tPRIMARY\t4\tlab.t.id\t1\t')
+        sys.exit(0)
+    if '--raw' not in args:
+        raise SystemExit('unexpected client invocation')
     if query.startswith('KILL '):
         checkpoint=json.loads(Path(env('RESULT')).read_text())
         assert checkpoint['reason_code']=='SESSION_KILL_ATTEMPTING'
@@ -79,9 +96,18 @@ if 'exec' in args:
     elif section=='lock_waits':
         out({'waiting_transaction_id':'101','waiting_connection_id':'43',
              'blocking_transaction_id':'100','blocking_connection_id':'42'})
+        if env('MOCK_WAITER'):
+            out({'waiting_transaction_id':'102','waiting_connection_id':env('MOCK_WAITER'),
+                 'blocking_transaction_id':'100','blocking_connection_id':'42'})
     elif section=='inspect':
         if env('MOCK_NOT_FOUND'): sys.exit(0)
-        out({'connection_id':env('MOCK_ROW_ID','42'),'query_id':env('MOCK_QUERY_ID','73'),
+        if env('SESSION_ACTION','diagnose')=='diagnose':
+            target=int(query.rsplit('p.ID=',1)[1].rstrip(';\n'))
+            out({'connection_id':str(target),'query_id':str(target+10)}); sys.exit(0)
+        reread=Path(env('MOCK_SQL_LOG')).read_text().count('/* sessions:inspect */')>1
+        if reread and env('MOCK_FAIL_REREAD'): die()
+        query_id=env('MOCK_QUERY_ID_AFTER') if reread and env('MOCK_QUERY_ID_AFTER') else env('MOCK_QUERY_ID','73')
+        out({'connection_id':env('MOCK_ROW_ID','42'),'query_id':query_id,
              'user':env('MOCK_USER','app'),'host':'client:123','database':'example',
              'command':env('MOCK_COMMAND','Query'),
              'sql':'SELECT SLEEP(60)',
@@ -400,4 +426,139 @@ mariadb-b'
     "EXPECTED_SESSION=$MOCK_FINGERPRINT" MOCK_EMPTY_VERIFY=1
   [ "$status" -eq 0 ]
   [ "$(field '.reason_code')" = SESSION_VERIFICATION_UNAVAILABLE ]
+}
+
+plan_reads() {
+  if [ -e "$MOCK_SQL_LOG" ]; then grep -c 'sessions:plan' "$MOCK_SQL_LOG" || true; else echo 0; fi
+}
+
+@test "sessions explain returns the bounded plan of the inspected statement without mutation" {
+  run_sessions SESSION_ACTION=explain CONNECTION_ID=42
+  [ "$status" -eq 0 ]
+  [ "$(field '.status')" = READY ]
+  [ "$(field '.reason_code')" = SESSION_PLAN_READY ]
+  [ "$(field '.changed')" = false ]
+  [ "$(field '.statement_confirmed')" = true ]
+  [ "$(field '.before.sql')" = 'SELECT SLEEP(60)' ]
+  [ "$(field '.before | has("fingerprint")')" = false ]
+  [ "$(field '.plan.rows | length')" = 2 ]
+  [ "$(field '.plan.rows[0].type')" = ALL ]
+  [ "$(field '.plan.rows[0].key')" = null ]
+  [ "$(field '.plan.rows[0].Extra')" = 'Using where' ]
+  # Batch escaping is decoded, and an empty value stays an empty string.
+  [ "$(field '.plan.rows[1].table')" = $'b\tx' ]
+  [ "$(field '.plan.rows[1].Extra')" = '' ]
+  [ "$(field '.findings | length')" = 1 ]
+  [ "$(field '.findings[0].table')" = t ]
+  [ "$(field '.findings[0].estimated_rows')" = 199836 ]
+  grep -qxF 'SET STATEMENT max_statement_time=5 FOR SHOW EXPLAIN /* sessions:plan */ FOR 42;' "$MOCK_SQL_LOG"
+  [ "$(grep -c 'sessions:inspect' "$MOCK_SQL_LOG")" = 2 ]
+  [[ "$output" != *unit-only-password* ]]
+  assert_no_kill
+}
+
+@test "sessions explain is read-only: no gates, protected accounts allowed" {
+  run_sessions SESSION_ACTION=explain CONNECTION_ID=42 DRY_RUN=false
+  [ "$status" -eq 0 ]
+  [ "$(field '.reason_code')" = SESSION_PLAN_READY ]
+  run_sessions SESSION_ACTION=explain CONNECTION_ID=42 MOCK_USER=root
+  [ "$status" -eq 0 ]
+  [ "$(field '.reason_code')" = SESSION_PLAN_READY ]
+  assert_no_kill
+}
+
+@test "sessions explain requires a valid connection identifier before SQL" {
+  run_sessions SESSION_ACTION=explain
+  [ "$status" -ne 0 ]
+  [ "$(field '.reason_code')" = SESSION_INVALID_INPUT ]
+  run_sessions SESSION_ACTION=explain 'CONNECTION_ID=42;DROP TABLE example'
+  [ "$status" -ne 0 ]
+  [ "$(field '.reason_code')" = SESSION_INVALID_INPUT ]
+  [ ! -e "$MOCK_SQL_LOG" ]
+}
+
+@test "sessions explain does not ask an idle or absent connection for a plan" {
+  run_sessions SESSION_ACTION=explain CONNECTION_ID=42 MOCK_COMMAND=Sleep
+  [ "$status" -ne 0 ]
+  [ "$(field '.reason_code')" = SESSION_QUERY_NOT_RUNNING ]
+  [ "$(field '.before.command')" = Sleep ]
+  run_sessions SESSION_ACTION=explain CONNECTION_ID=42 MOCK_NOT_FOUND=1
+  [ "$status" -eq 0 ]
+  [ "$(field '.reason_code')" = SESSION_NOT_FOUND ]
+  run_sessions SESSION_ACTION=explain CONNECTION_ID=42 MOCK_FAIL_SECTION=inspect
+  [ "$status" -ne 0 ]
+  [ "$(field '.reason_code')" = SESSION_INSPECTION_FAILED ]
+  [ "$(plan_reads)" = 0 ]
+}
+
+@test "sessions explain maps server errors to outcomes without exposing client output" {
+  for row in 1094:NO_ACTION:SESSION_NOT_FOUND:0 1933:NO_ACTION:SESSION_PLAN_UNAVAILABLE:0 \
+    1969:ERROR:SESSION_PLAN_TIMEOUT:1 2013:ERROR:SESSION_PLAN_FAILED:1; do
+    IFS=: read -r code state reason rc <<< "$row"
+    run_sessions SESSION_ACTION=explain CONNECTION_ID=42 "MOCK_PLAN_ERROR_CODE=$code"
+    [ "$status" -eq "$rc" ]
+    [ "$(field '.status')" = "$state" ]
+    [ "$(field '.reason_code')" = "$reason" ]
+    [ "$(field '.before.connection_id')" = 42 ]
+    [ "$(field 'has("plan")')" = false ]
+    [[ "$output" != *unit-only-password* ]]
+  done
+}
+
+@test "sessions explain reports unreadable plan output as a failure" {
+  run_sessions SESSION_ACTION=explain CONNECTION_ID=42 MOCK_PLAN_BAD=1
+  [ "$status" -ne 0 ]
+  [ "$(field '.reason_code')" = SESSION_PLAN_FAILED ]
+}
+
+@test "sessions explain does not tie a plan to the inspected SQL it cannot confirm" {
+  run_sessions SESSION_ACTION=explain CONNECTION_ID=42 MOCK_QUERY_ID_AFTER=74
+  [ "$status" -eq 0 ]
+  [ "$(field '.status')" = PARTIAL ]
+  [ "$(field '.reason_code')" = SESSION_PLAN_UNCONFIRMED ]
+  [ "$(field '.statement_confirmed')" = false ]
+  [ "$(field '.plan.rows | length')" = 2 ]
+  # The mock recognises the re-read by counting inspections in this log.
+  rm -f "$MOCK_SQL_LOG"
+  run_sessions SESSION_ACTION=explain CONNECTION_ID=42 MOCK_FAIL_REREAD=1
+  [ "$status" -eq 0 ]
+  [ "$(field '.reason_code')" = SESSION_PLAN_UNCONFIRMED ]
+  [ "$(field '.statement_confirmed')" = null ]
+}
+
+@test "sessions diagnosis includes plans of the longest-running statements in one run" {
+  run_sessions SESSION_PLAN_LIMIT_DEFAULT=2
+  [ "$status" -eq 0 ]
+  [ "$(field '.reason_code')" = SESSION_DIAGNOSTICS_READY ]
+  [ "$(field '[.plans[].connection_id] | join(",")')" = 10,11 ]
+  [ "$(field '.plans[0].reason_code')" = SESSION_PLAN_READY ]
+  [ "$(field '.plans[0].statement_confirmed')" = true ]
+  [ "$(field '.plans[0].sql')" = $'select "a\\b"\nfrom example' ]
+  [ "$(field '.plans[0].findings[0].type')" = full_table_scan ]
+  assert_no_kill
+}
+
+@test "sessions diagnosis does not ask row-lock waiters for a plan" {
+  run_sessions MOCK_WAITER=10
+  [ "$status" -eq 0 ]
+  [ "$(field '[.plans[].connection_id] | join(",")')" = 11,12 ]
+  [ "$(plan_reads)" = 2 ]
+}
+
+@test "sessions diagnosis stays ready when plans are unavailable or turned off" {
+  run_sessions MOCK_PLAN_ERROR_CODE=1969
+  [ "$status" -eq 0 ]
+  [ "$(field '.reason_code')" = SESSION_DIAGNOSTICS_READY ]
+  [ "$(field '.plans[0].reason_code')" = SESSION_PLAN_TIMEOUT ]
+  [ "$(field '.plans[0] | has("plan")')" = false ]
+  rm -f "$MOCK_SQL_LOG"
+  run_sessions SESSION_PLAN_LIMIT_DEFAULT=0
+  [ "$status" -eq 0 ]
+  [ "$(field '.plans')" = null ]
+  [ "$(plan_reads)" = 0 ]
+  run_sessions MOCK_FAIL_SECTION=processlist
+  [ "$(field '.plans')" = null ]
+  run_sessions SESSION_PLAN_LIMIT_DEFAULT=6
+  [ "$status" -ne 0 ]
+  [ "$(field '.reason_code')" = SESSION_INVALID_POLICY ]
 }

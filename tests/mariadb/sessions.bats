@@ -110,6 +110,50 @@ payload() {
   assert_equal "$(jq -r .changed <<< "$TASK_RESULT")" false
 }
 
+@test "sessions API explains a real running statement without changing it" {
+  # SLEEP per row keeps the statement running while it answers the plan
+  # request between rows; a single long SLEEP answers only every few seconds.
+  local running="SELECT COUNT(*) FROM $TEST_DB.seq_1_to_1000000000 x JOIN $TEST_DB.lock_probe p WHERE SLEEP(0.001)=0"
+  local match="USER='$TEST_USER' AND COMMAND='Query' AND INFO LIKE 'SELECT COUNT(*) FROM $TEST_DB.seq%'"
+  spawn_client "$running;"
+  wait_value "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE $match;" 1
+  local id
+  id="$(db_sql "SELECT ID FROM information_schema.PROCESSLIST WHERE $match;")"
+  submit_sessions "$(payload diagnose)"
+  jq -e --arg id "$id" '.plans | any(.connection_id == $id and
+    .reason_code == "SESSION_PLAN_READY" and (.plan.rows | length) == 2)' <<< "$TASK_RESULT"
+  submit_sessions "$(payload explain "$id")"
+  assert_equal "$(jq -r .reason_code <<< "$TASK_RESULT")" SESSION_PLAN_READY
+  assert_equal "$(jq -r .statement_confirmed <<< "$TASK_RESULT")" true
+  assert_equal "$(jq -r .before.connection_id <<< "$TASK_RESULT")" "$id"
+  jq -e '.plan.rows | any(.table == "x") and any(.table == "p")' <<< "$TASK_RESULT"
+  jq -e '.before | has("fingerprint") | not' <<< "$TASK_RESULT"
+  assert_equal "$(jq -r .changed <<< "$TASK_RESULT")" false
+  assert_equal "$(db_sql "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID=$id AND COMMAND='Query';")" 1
+}
+
+@test "sessions API times out a lock-waiting statement's plan and refuses an idle one" {
+  start_blocker
+  # Outlast the default 50-second lock wait, so the waiter is still waiting
+  # when the task result is checked.
+  spawn_client "SET SESSION innodb_lock_wait_timeout=120; UPDATE $TEST_DB.lock_probe SET n=n+10 WHERE id=1;"
+  wait_value "SELECT COUNT(*) FROM information_schema.INNODB_LOCK_WAITS w JOIN information_schema.INNODB_TRX b
+    ON b.TRX_ID=w.BLOCKING_TRX_ID WHERE b.TRX_MYSQL_THREAD_ID=$BLOCKER;" 1
+  local waiter
+  waiter="$(db_sql "SELECT r.TRX_MYSQL_THREAD_ID FROM information_schema.INNODB_LOCK_WAITS w
+    JOIN information_schema.INNODB_TRX r ON r.TRX_ID=w.REQUESTING_TRX_ID
+    JOIN information_schema.INNODB_TRX b ON b.TRX_ID=w.BLOCKING_TRX_ID
+    WHERE b.TRX_MYSQL_THREAD_ID=$BLOCKER;")"
+  submit_sessions "$(payload explain "$waiter")"
+  assert_equal "$(jq -r .reason_code <<< "$TASK_RESULT")" SESSION_PLAN_TIMEOUT
+  assert_equal "$(db_sql "SELECT COUNT(*) FROM information_schema.INNODB_LOCK_WAITS w
+    JOIN information_schema.INNODB_TRX r ON r.TRX_ID=w.REQUESTING_TRX_ID
+    WHERE r.TRX_MYSQL_THREAD_ID=$waiter;")" 1
+  submit_sessions "$(payload explain "$BLOCKER")"
+  assert_equal "$(jq -r .reason_code <<< "$TASK_RESULT")" SESSION_QUERY_NOT_RUNNING
+  assert_equal "$(db_sql "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE TRX_MYSQL_THREAD_ID=$BLOCKER;")" 1
+}
+
 @test "sessions API KILL QUERY stops a real statement but leaves its transaction active" {
   spawn_client "START TRANSACTION; UPDATE $TEST_DB.lock_probe SET n=n+1 WHERE id=1; SELECT SLEEP(90);"
   wait_value "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER='$TEST_USER' AND INFO='SELECT SLEEP(90)';" 1

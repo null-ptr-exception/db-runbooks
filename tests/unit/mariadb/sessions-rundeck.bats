@@ -132,7 +132,7 @@ from pathlib import Path
 p=Path(sys.argv[1])/'examples/rundeck/mariadb-sessions.yaml'
 s=p.read_text()
 assert s.count('- name: mariadb_sessions\n')==1
-assert 'values: [diagnose, kill-query, kill-connection]' in s
+assert 'values: [diagnose, explain, kill-query, kill-connection]' in s
 assert 'value: diagnose' in s
 assert 'enforced: true' in s
 assert '- exec: /opt/db-runbooks/bin/run-mariadb-sessions.sh' in s

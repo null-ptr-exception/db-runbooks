@@ -1,8 +1,9 @@
 # MariaDB session diagnostics and remediation
 
 `POST /tasks/sessions` provides one fixed-action interface for one Rundeck job.
-It diagnoses the exact selected pod or explicitly interrupts a selected client
-statement/connection. It accepts no SQL text and installs no monitoring platform.
+It diagnoses the exact selected pod, shows the execution plan of one running
+statement, or explicitly interrupts a selected client statement/connection. It
+accepts no SQL text and installs no monitoring platform.
 
 ## Request
 
@@ -14,8 +15,8 @@ statement/connection. It accepts no SQL text and installs no monitoring platform
 |---|---|---|
 | `namespace` | required | MariaDB instance namespace. |
 | `target_pod` | required | Exact pod to inspect/act on, including replicas. |
-| `action` | `diagnose` | `diagnose`, `kill-query`, or `kill-connection`. |
-| `connection_id` | empty | Positive decimal process-list ID for termination. |
+| `action` | `diagnose` | `diagnose`, `explain`, `kill-query`, or `kill-connection`. |
+| `connection_id` | empty | Positive decimal process-list ID for `explain` and termination. |
 | `dry_run` | `true` | Preview termination or execute it. |
 | `confirm` | `false` | Explicit acknowledgement of execution. |
 | `expected_session` | empty | Identity fingerprint returned by termination preview. |
@@ -42,6 +43,16 @@ The default action is read-only. Result `sections` contains:
 - `lock_waits`: current row-lock waiting/blocking transaction relationships.
   An idle blocker may have null SQL text.
 
+`plans` holds the execution plans of the longest-running client statements in
+`processlist` (3 by default), so one diagnosis shows both what is running and how.
+Each entry has the connection, query ID, user, database, duration, SQL and a
+`reason_code`; when a plan was read it also has `plan`, `statement_confirmed` and
+`findings`, as described under [`explain`](#execution-plan-of-one-running-statement).
+Statements listed as waiting in `lock_waits` are left out, because they cannot
+answer until the wait ends. `SESSION_PLAN_SKIPPED` means the task had already run
+for 60 seconds. `plans` is `null` when it is turned off or `processlist` was not
+collected. A missing plan never changes the overall READY/PARTIAL/ERROR result.
+
 Each section has `collected`, its read-start `collected_at`, `rows`, and
 `truncated`. The top-level timestamp is the task collection start. Failed reads return
 `rows:null`, not an empty healthy result. `findings` groups **observed** row-lock
@@ -52,6 +63,54 @@ that high running-thread counts prove CPU, disk or lock contention.
 Snapshots are sequential and non-atomic, including the transaction/process-list
 join. A disappeared process-list row is possible. The result includes collection
 time and exact pod, not a reconstruction of the original alert instant.
+
+## Execution plan of one running statement
+
+Diagnosis already includes the plans of the longest-running statements. Use
+`explain` for any other one. It is read-only. Take `connection_id` from the `processlist` section of a
+diagnosis on the same pod:
+
+```json
+{"namespace":"mariadb-1","target_pod":"mariadb-0","action":"explain","connection_id":"42"}
+```
+
+The task reads the connection, runs
+[`SHOW EXPLAIN FOR`](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/show/show-explain)
+on it, then reads the connection again. `dry_run`, `confirm` and
+`expected_session` do not apply. Protected accounts can be explained, because
+nothing is changed.
+
+| Field | Meaning |
+|---|---|
+| `before` | The connection as read before the plan: user, host, command, SQL, query ID, transaction. No fingerprint: a termination needs its own preview. |
+| `plan.rows` | One object per plan row, keyed by the server's `EXPLAIN` column names. Values are strings or null, as the server printed them. |
+| `statement_confirmed` | `true` when the query ID was unchanged after the plan, so the plan belongs to the SQL in `before`. `false` when a later statement started or the connection ended; `null` when the second read failed. |
+| `findings` | One `full_table_scan` entry, with `estimated_rows`, for each plan row whose access type is `ALL`. |
+
+| State/reason | Meaning |
+|---|---|
+| `READY / SESSION_PLAN_READY` | Plan returned and `statement_confirmed:true`. |
+| `PARTIAL / SESSION_PLAN_UNCONFIRMED` | Plan returned, but it cannot be tied to the SQL in `before`. |
+| `NO_ACTION / SESSION_NOT_FOUND` | The connection does not exist, or ended before the plan was read. |
+| `NO_ACTION / SESSION_PLAN_UNAVAILABLE` | The statement has no plan to show (MariaDB error 1933). This covers DDL such as `ALTER TABLE`, a statement still waiting for a metadata lock, and a statement that finished before the plan was read. |
+| `BLOCKED / SESSION_QUERY_NOT_RUNNING` | The connection is idle (`Sleep`) or is not running a client statement. |
+| `ERROR / SESSION_PLAN_TIMEOUT` | The target did not answer within the read timeout. The target thread produces its own plan, so a statement waiting for a row lock cannot answer until the wait ends. Check the `lock_waits` section of a diagnosis. |
+| `ERROR / SESSION_PLAN_FAILED` | The plan read or its output failed for another reason. Raw client errors are discarded. |
+
+The read timeout (`SESSION_READ_TIMEOUT_DEFAULT`) bounds the wait; without it
+the server waits up to 30 seconds and then reports a lock wait timeout. A
+request that times out leaves the target statement running.
+
+The plan uses the tabular format, which MariaDB 10.6 already has.
+`FORMAT=JSON` and `SHOW ANALYZE` need MariaDB 10.9 or later and are not used.
+The output of a running statement can differ slightly from `EXPLAIN` of the
+same SQL, for example in `select_type` for subqueries. A plan shows how the
+statement is being run, not why it is slow; read it with the statement's row
+counts and the server load before recommending an index.
+
+The error numbers above were observed on MariaDB 10.6.28 and 10.11.19. Both
+return 1933 for an idle target and a running `ALTER TABLE`; the message text
+differs between the two versions.
 
 ## Preview and execute termination
 
@@ -147,7 +206,8 @@ the authorized operational audience, outside public source/examples.
 
 Deployment policy in `mariadb.env` controls row limit (100, max 1000), SQL text
 limit (4096, max 65536), read statement timeout (5 seconds, max 10), verification
-attempts (3, max 5, one second apart), and additional protected users. Each list
+attempts (3, max 5, one second apart), plans collected per diagnosis
+(`SESSION_PLAN_LIMIT_DEFAULT`, 3, max 5, 0 turns it off), and additional protected users. Each list
 fetches one extra row to detect truncation. A row cap bounds returned data;
 it does not eliminate scanning/sorting cost. No Performance Schema/sys schema
 installation is required. SQL/timeouts must be validated against deployment's
@@ -159,5 +219,5 @@ Focused unit tests: `bats tests/unit/mariadb/sessions.bats`.
 API-client tests: `bats tests/unit/mariadb/sessions-rundeck.bats`.
 Real operator/API tests: `bats tests/mariadb/sessions.bats` (requires the normal
 MariaDB suite infrastructure). The integration file covers real competing
-transactions, blocking/idle sessions, query interruption, connection rollback
-and refused mutation. Run it only in an explicitly authorized sandbox.
+transactions, blocking/idle sessions, the plan of a running statement and of a
+lock-waiting one, query interruption, connection rollback and refused mutation. Run it only in an explicitly authorized sandbox.
